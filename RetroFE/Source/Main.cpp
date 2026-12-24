@@ -161,7 +161,8 @@ int main(int argc, char** argv)
         else if (param == "-version" ||
             param == "--version" ||
             param == "-v") {
-            std::cout << std::endl << "RetroFE Version " << RETROFE_VERSION_DESCRIBE << "-" << RETROFE_WC_BRANCH << RETROFE_VERSION_PATCH << std::endl << std::flush;
+            std::cout << std::endl << "RetroFE Version " << RETROFE_VERSION_LABEL
+                      << "\nBuilt: " << RETROFE_BUILD_DATE << std::endl << std::flush;
             sendEnterKey();
             return 0;
         }
@@ -291,7 +292,8 @@ int main(int argc, char** argv)
             // Display information about RetroFE
             std::cout << std::endl;
             std::cout << "Absolute Path: " << Configuration::absolutePath << std::endl;
-            std::cout << "RetroFE Version: " << RETROFE_VERSION_DESCRIBE << "-" << RETROFE_WC_BRANCH << RETROFE_VERSION_PATCH << std::endl;
+            std::cout << "RetroFE Version: " << RETROFE_VERSION_LABEL
+                      << "\nBuilt: " << RETROFE_BUILD_DATE << std::endl;
             std::cout << std::endl;
             std::cout << "RetroFE is a cross-platform desktop frontend designed for MAME cabinets and game centers, with a focus on simplicity and customization." << std::endl;
             std::cout << "Licensed under GNU General Public License, version 3 or later (GPLv3+)" << std::endl;
@@ -344,9 +346,12 @@ int main(int argc, char** argv)
     gst_debug_set_default_threshold(GST_LEVEL_ERROR);
 
 
+    int exitStatus = EXIT_SUCCESS;
     try {
         while (true) {
+            if (!config.StartLogging(&config)) return EXIT_FAILURE;
             if (!ImportConfiguration(&config)) {
+                LOG_ERROR("RetroFE", "Startup aborted: configuration could not be loaded");
                 // Exit with a heads up...
                 std::string logFile = Utils::combinePath(Configuration::absolutePath, "log.txt");
                 if(Utils::isOutputATerminal()) {
@@ -359,24 +364,33 @@ int main(int argc, char** argv)
                 exit(EXIT_FAILURE);
             }
             bool reboot = false;
+            bool startupFailed = false;
             {
                 // Destroy the RetroFE instance (fonts, textures) while SDL/SDL_ttf are still
                 // initialized. Destroying it after SDL::deInitialize(true) closed TTF fonts
                 // after TTF_Quit and aborted on every reboot (e.g. theme change on Linux).
                 RetroFE p(config);
                 reboot = p.run();
+                startupFailed = p.startupFailed();
             }
             if (reboot){ // Check if we need to reboot after running
                 SDL::deInitialize(true);   // full teardown: destroys window/renderer/subsystems
                 config.clearProperties();
                 continue;
             }
-            else
+            else {
+                if (startupFailed) exitStatus = EXIT_FAILURE;
                 break;
+            }
         }
     }
     catch (std::exception& e) {
-        LOG_ERROR("EXCEPTION", e.what());
+        LOG_ERROR("EXCEPTION", "RetroFE aborted: " << e.what());
+        exitStatus = EXIT_FAILURE;
+    }
+    catch (...) {
+        LOG_ERROR("EXCEPTION", "RetroFE aborted with an unknown exception");
+        exitStatus = EXIT_FAILURE;
     }
 
     GStreamerVideo::waitForControlTasks();
@@ -389,7 +403,7 @@ int main(int argc, char** argv)
     // Release the 1ms timer request back to the OS
     timeEndPeriod(1);
 #endif
-    return 0;
+    return exitStatus;
 }
 
 static bool ImportConfiguration(Configuration* c) {
@@ -400,6 +414,7 @@ static bool ImportConfiguration(Configuration* c) {
     const DirectoryContents rootContents(configPath);
     
     if(!rootContents.contains("settings.conf")) {
+        LOG_ERROR("Configuration", "Required settings file is missing: " + settingsConfPath + ".conf");
         std::string logFile = "\nCheck the log for details: " + Utils::combinePath(Configuration::absolutePath, "log.txt");
         if(Utils::isOutputATerminal()) {
             std::cout << std::endl << "RetroFE failed to find a valid settings.conf in the current directory" + logFile << std::endl;
@@ -435,7 +450,7 @@ static bool ImportConfiguration(Configuration* c) {
     }
 
     // log version
-    LOG_INFO("RetroFE", "Version: " << RETROFE_VERSION_DESCRIBE << "-" << RETROFE_WC_BRANCH << RETROFE_VERSION_PATCH << " starting");
+    LOG_INFO("RetroFE", "Version: " << RETROFE_VERSION_LABEL << " starting");
     LOG_INFO("RetroFE", "Built: " << RETROFE_BUILD_DATE);
 
     #ifdef WIN32
@@ -573,9 +588,7 @@ static bool ImportConfiguration(Configuration* c) {
     }
 
     LOG_INFO("RetroFE", "Imported configuration");
-    bool dumpProperties = false;
-    c->getProperty(OPTION_DUMPPROPERTIES, dumpProperties);
-    if (dumpProperties) {
+    if (c->getBool(OPTION_DUMPPROPERTIES, false)) {
             c->dumpPropertiesToFile(Utils::combinePath(Configuration::absolutePath, "properties.txt"));
     }
     return true;

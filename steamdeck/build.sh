@@ -102,6 +102,8 @@ def rename(s):
     keep = "\0MANIFEST\0"
     s = s.replace("org.coinops.Runtime.yml", keep)
     s = s.replace("org.coinops.Runtime", app_id)
+    # GitHub runner expression -> local variable (exported below)
+    s = s.replace("${{ runner.temp }}", "$RUNNER_TEMP")
     return s.replace(keep, "org.coinops.Runtime.yml")
 n = 0
 for job in wf["jobs"].values():
@@ -119,6 +121,16 @@ PY
 # Steps that may fail without stopping the build (they need a desktop
 # session / D-Bus that WSL doesn't have). Matched against the step name.
 WARN_ONLY_REGEX="${WARN_ONLY_REGEX:-^Smoke test}"
+
+# Stand-ins for the GitHub runner's temp folder and step-output files.
+export RUNNER_TEMP="$LOG_DIR/runner-temp"
+export GITHUB_OUTPUT="$LOG_DIR/github-output"
+export GITHUB_ENV="$LOG_DIR/github-env"
+mkdir -p "$RUNNER_TEMP"; : > "$GITHUB_OUTPUT"; : > "$GITHUB_ENV"
+if grep -q -F '${{' "$STEP_DIR"/*.sh; then
+  echo ">>> WARNING: workflow uses GitHub expressions this script doesn't replace:"
+  grep -n -F '${{' "$STEP_DIR"/*.sh || true
+fi
 
 FROM_STEP="${FROM_STEP:-1}"
 for script in "$STEP_DIR"/*.sh; do

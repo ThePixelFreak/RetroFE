@@ -1327,6 +1327,12 @@ void GStreamerVideo::runUriPumpOnControl() {
             lifecycle_.load(std::memory_order_acquire) == PipelineLifecycle::Draining ||
             lifecycle_.load(std::memory_order_acquire) == PipelineLifecycle::Stopping)
         {
+            LOG_DEBUG("GStreamerVideo", "URI pump skipped: instance=" << this
+                << " request=" << desiredRetargetRequestId_
+                << " in_flight=" << retargetInFlight_
+                << " lifecycle=" << static_cast<int>(lifecycle_.load(std::memory_order_acquire))
+                << " pipeline=" << (pipeline_ != nullptr)
+                << " target=" << desiredRetargetFile_);
             return;
         }
 
@@ -1504,12 +1510,6 @@ void GStreamerVideo::runUriPumpOnControl() {
         // Keep the warm allocation/pipeline, but never present pixels from the
         // previous URI while the new URI is waiting for its first copied frame.
         awaitingInitialPreroll_.store(false, std::memory_order_release);
-        // Steam Deck: a non-instant switch ends with the pipeline in PAUSED
-        // (READY -> PAUSED below). Record that, or a Playing state carried over
-        // from the previous URI makes the component's resume() a no-op and the
-        // new video stays on its first frame.
-        if (needsPrerollState)
-            playbackState_.store(PlaybackState::Paused, std::memory_order_release);
     }
 
     /*
@@ -1527,13 +1527,36 @@ void GStreamerVideo::runUriPumpOnControl() {
             : "URI switch started (cold/warm-preroll): ") +
         targetFile);
 
-    if (!needsPrerollState)
+    if (!needsPrerollState) {
+        // resume()/pause() called after openMedia() but before this pump ran
+        // captured the pre-pump epoch and will be dropped when their control
+        // tasks see newEpoch, while playbackState_ already reflects the intent.
+        const PlaybackState desired = playbackState_.load(std::memory_order_acquire);
+        if (desired == PlaybackState::Playing && actualState != GST_STATE_PLAYING) {
+            gst_element_set_state(pipeline_, GST_STATE_PLAYING);
+        }
+        else if (desired == PlaybackState::Paused && actualState == GST_STATE_PLAYING) {
+            gst_element_set_state(pipeline_, GST_STATE_PAUSED);
+        }
         return;
+    }
+
+    const GstState targetState =
+        (preserveReady && playbackState_.load(std::memory_order_acquire) == PlaybackState::Playing)
+        ? GST_STATE_PLAYING
+        : GST_STATE_PAUSED;
+
+    // Steam Deck: when the switch ends in PAUSED, record that, so a Playing
+    // state carried over from the previous URI can never make the component's
+    // resume() a no-op (video stuck on its first frame; seen in FW27's
+    // full-screen attract videos before milestone 8 started PLAYING directly).
+    if (targetState == GST_STATE_PAUSED)
+        playbackState_.store(PlaybackState::Paused, std::memory_order_release);
 
     const GstStateChangeReturn ret =
         gst_element_set_state(
             pipeline_,
-            GST_STATE_PAUSED);
+            targetState);
 
     if (ret != GST_STATE_CHANGE_FAILURE)
         return;
@@ -2412,6 +2435,18 @@ bool GStreamerVideo::openMedia(const std::string& file, bool cpuFallback) {
 
         desiredRetargetFile_ = file;
         ++desiredRetargetRequestId_;
+
+        // Record the retained instance's scheduling state at the request, so
+        // a missing switch can be distinguished from missing UI playback intent.
+        LOG_DEBUG("GStreamerVideo", "URI request: instance=" << this
+            << " request=" << desiredRetargetRequestId_
+            << " in_flight=" << retargetInFlight_
+            << " task_queued=" << retargetTaskQueued_
+            << " permit_queued=" << startupPermitQueued_.load(std::memory_order_acquire)
+            << " lifecycle=" << static_cast<int>(lifecycle_.load(std::memory_order_acquire))
+            << " actual=" << static_cast<int>(actualGstState_.load(std::memory_order_acquire))
+            << " intent=" << static_cast<int>(playbackState_.load(std::memory_order_acquire))
+            << " target=" << file);
 
         coalesced =
             retargetInFlight_ ||
