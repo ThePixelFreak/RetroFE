@@ -1,0 +1,7 @@
+# Local-only files (not published)
+__pycache__/
+*.pyc
+*.bak-*
+*.before-*
+*.so
+system-menu/assets/inigo-original/

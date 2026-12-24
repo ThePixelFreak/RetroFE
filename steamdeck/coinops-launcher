@@ -1,0 +1,53 @@
+#!/bin/sh
+# CoinOPS Steam Deck launcher (replaces the Flatpak's /app/bin/coinops-launcher).
+# Runs RetroFE; when you quit RetroFE, shows the System Menu; RETURN starts RetroFE again,
+# EXIT TO STEAM ends here. Content folders without exit.sh behave as before (no menu).
+set -u
+if [ "$#" -lt 1 ]; then
+    echo "Usage:"
+    echo "  flatpak run org.coinops.SteamDeck <CoinOPS build folder>"
+    exit 1
+fi
+COINOPS_ROOT="$1"
+shift
+if [ ! -f "$COINOPS_ROOT/settings.conf" ]; then
+    echo "settings.conf not found in CoinOPS build folder:"
+    echo "  $COINOPS_ROOT"
+    exit 1
+fi
+export RETROFE_PATH="$COINOPS_ROOT"
+cd "$COINOPS_ROOT" || exit 1
+
+MENU_DIR="${COINOPS_MENU_DIR:-/app/share/coinops-system-menu}"
+# Inside the Flatpak this is ~/.var/app/org.coinops.SteamDeck/cache/coinops-sd (visible from outside).
+STATE="${XDG_CACHE_HOME:-/tmp}/coinops-sd"
+mkdir -p "$STATE"
+export COINOPS_MENU_REQUEST="$STATE/menu-request"
+MENU_LOG="$STATE/system-menu.log"
+
+while :; do
+    rm -f "$COINOPS_MENU_REQUEST"
+    /app/bin/retrofe "$@"
+    rc=$?
+    # Keep a copy of each RetroFE log (log.txt is rewritten on every start); keep the newest 10.
+    mkdir -p "$STATE/retrofe-logs"
+    cp -p "$COINOPS_ROOT/log.txt" "$STATE/retrofe-logs/log-$(date +%Y%m%d-%H%M%S).txt" 2>/dev/null
+    ls -1t "$STATE"/retrofe-logs/log-*.txt 2>/dev/null | tail -n +11 | while read -r f; do rm -f "$f"; done
+    # RetroFE starts exit.sh in the background as it quits; give it up to 2 seconds.
+    n=0
+    while [ ! -e "$COINOPS_MENU_REQUEST" ] && [ "$n" -lt 20 ]; do
+        sleep 0.1
+        n=$((n + 1))
+    done
+    if [ ! -e "$COINOPS_MENU_REQUEST" ] || [ ! -f "$MENU_DIR/menu.py" ]; then
+        exit "$rc"          # crash, Steam closed it, or no menu in this content: stop as before
+    fi
+    echo "=== $(date '+%F %T') menu" >> "$MENU_LOG"
+    python3 -B "$MENU_DIR/menu.py" --root "$COINOPS_ROOT" >> "$MENU_LOG" 2>&1
+    m=$?
+    echo "=== $(date '+%F %T') menu exit $m" >> "$MENU_LOG"
+    case "$m" in
+        30) exit 0 ;;       # EXIT TO STEAM
+        *) ;;               # 10 = RETURN; anything else (menu error): back to RetroFE
+    esac
+done
