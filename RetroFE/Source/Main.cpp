@@ -358,8 +358,15 @@ int main(int argc, char** argv)
                 }
                 exit(EXIT_FAILURE);
             }
-            RetroFE p(config);
-            if (p.run()){ // Check if we need to reboot after running
+            bool reboot = false;
+            {
+                // Destroy the RetroFE instance (fonts, textures) while SDL/SDL_ttf are still
+                // initialized. Destroying it after SDL::deInitialize(true) closed TTF fonts
+                // after TTF_Quit and aborted on every reboot (e.g. theme change on Linux).
+                RetroFE p(config);
+                reboot = p.run();
+            }
+            if (reboot){ // Check if we need to reboot after running
                 SDL::deInitialize(true);   // full teardown: destroys window/renderer/subsystems
                 config.clearProperties();
                 continue;

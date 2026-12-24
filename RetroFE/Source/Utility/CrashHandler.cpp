@@ -19,6 +19,7 @@
 #include <fcntl.h>     // For low-level open()
 #include <execinfo.h>  // For backtrace and backtrace_symbols_fd
 #include <csignal>
+#include <cstdlib>
 #include <cerrno>
 #endif
 
@@ -96,9 +97,15 @@ void CrashHandler::initialize() {
         baseDir = fs::path(buffer).parent_path();
         g_EmergencyLogPath = Utils::combinePath(baseDir.parent_path().string(), "log.txt");
 #else
+        // Prefer the content folder (RETROFE_PATH): in a Flatpak the binary lives in
+        // read-only /app/bin, so a crash report written next to it is silently lost.
+        const char* retrofePath = std::getenv("RETROFE_PATH");
         char buffer[PATH_MAX];
-        ssize_t len = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1);
-        if (len != -1) {
+        ssize_t len = -1;
+        if (retrofePath && *retrofePath) {
+            g_EmergencyLogPath = Utils::combinePath(std::string(retrofePath), "log.txt");
+        }
+        else if ((len = readlink("/proc/self/exe", buffer, sizeof(buffer) - 1)) != -1) {
             buffer[len] = '\0';
             baseDir = fs::path(buffer).parent_path();
             g_EmergencyLogPath = Utils::combinePath(baseDir.string(), "log.txt");
