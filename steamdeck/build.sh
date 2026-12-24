@@ -105,6 +105,21 @@ def rename(s):
     # GitHub runner expression -> local variable (exported below)
     s = s.replace("${{ runner.temp }}", "$RUNNER_TEMP")
     return s.replace(keep, "org.coinops.Runtime.yml")
+# Steam Deck additions, run at the end of these workflow steps:
+#  - our launcher (RetroFE -> System Menu loop) replaces the generated one
+#  - the System Menu module is appended to the generated manifest
+EXTRA = {
+    "Create Flatpak metadata":
+        "\n# --- Steam Deck (steamdeck/build.sh) ---\n"
+        "cp steamdeck/coinops-launcher Packaging/Flatpak/coinops-launcher\n"
+        "chmod +x Packaging/Flatpak/coinops-launcher\n"
+        "echo 'Steam Deck: launcher with System Menu installed'\n",
+    "Create native Flatpak manifest":
+        "\n# --- Steam Deck (steamdeck/build.sh) ---\n"
+        "cat steamdeck/manifest-additions.yml >> org.coinops.Runtime.yml\n"
+        "echo 'Steam Deck: System Menu module appended to the manifest'\n",
+}
+found = set()
 n = 0
 for job in wf["jobs"].values():
     for step in job["steps"]:
@@ -112,10 +127,17 @@ for job in wf["jobs"].values():
             continue
         n += 1
         name = step.get("name", "step %d" % n)
+        script = rename(step["run"])
+        if name in EXTRA:
+            script = script.rstrip("\n") + "\n" + EXTRA[name]
+            found.add(name)
         with open(os.path.join(out, "%02d.sh" % n), "w") as f:
-            f.write(rename(step["run"]))
+            f.write(script)
         with open(os.path.join(out, "%02d.name" % n), "w") as f:
             f.write(name)
+missing = set(EXTRA) - found
+if missing:
+    sys.exit("Steam Deck additions: workflow step(s) not found (renamed upstream?): " + ", ".join(sorted(missing)))
 PY
 
 # Steps that may fail without stopping the build (they need a desktop

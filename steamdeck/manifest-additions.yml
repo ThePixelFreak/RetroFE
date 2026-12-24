@@ -1,0 +1,19 @@
+  # ======================================================
+  # Steam Deck: CoinOPS System Menu (steamdeck/system-menu)
+  #
+  # Appended to the end of the generated manifest by steamdeck/build.sh,
+  # after runtime-cleanup, so the menu files stay in the runtime.
+  # SDL3, SDL3_ttf and SDL3_image (26.08 runtime) are loaded with ctypes.
+  # theme_video_native.so is Inigo's FFmpeg theme-preview decoder.
+  # ======================================================
+  - name: coinops-system-menu
+    buildsystem: simple
+    build-commands:
+      - cc -O2 -fPIC -shared -Wall -Wextra native/theme_video_native.c -o theme_video_native.so $(pkg-config --cflags --libs libavformat libavcodec libavutil libswscale)
+      - install -Dm644 -t /app/share/coinops-system-menu menu.py ui.py engine.py sysinfo.py theme_video.py
+      - install -Dm755 theme_video_native.so /app/share/coinops-system-menu/theme_video_native.so
+      - install -Dm644 -t /app/share/coinops-system-menu/assets assets/DejaVuSans.ttf assets/background.png assets/logo.png assets/config.png assets/return.png assets/exit.png assets/wordmark-bounds.json
+      - install -Dm644 -t /app/share/coinops-system-menu/codec-samples codec-samples/h264.mp4 codec-samples/h265.mp4
+    sources:
+      - type: dir
+        path: steamdeck/system-menu
