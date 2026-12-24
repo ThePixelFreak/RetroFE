@@ -16,6 +16,9 @@ if [ ! -f "$COINOPS_ROOT/settings.conf" ]; then
     exit 1
 fi
 export RETROFE_PATH="$COINOPS_ROOT"
+# Playlist video handoff off by default (it froze playlist videos on the Deck, 2026-11-30).
+# Set RETROFE_VIDEO_DISABLE_PLAYLIST_HANDOFF=0 (e.g. with flatpak override) to turn it back on.
+export RETROFE_VIDEO_DISABLE_PLAYLIST_HANDOFF="${RETROFE_VIDEO_DISABLE_PLAYLIST_HANDOFF:-1}"
 cd "$COINOPS_ROOT" || exit 1
 
 MENU_DIR="${COINOPS_MENU_DIR:-/app/share/coinops-system-menu}"
