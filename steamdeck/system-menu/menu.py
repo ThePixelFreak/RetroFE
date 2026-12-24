@@ -51,7 +51,7 @@ class Menu:
         self.stack = []
         self.state = {}
         self.pending = {}                     # option id -> choice index
-        self.current = None                    # option id -> detected index (None = Custom)
+        self.current = None                    # option id -> detected index (None = Inconsistent)
         self.engine = None
         self.error = ""
         self.notice = ""
@@ -366,7 +366,7 @@ class Menu:
             y = top + (n - first) * step
             if kind == "option":
                 idx = self.value_index(obj)
-                value = obj["choices"][idx]["label"] if idx is not None else "Custom"
+                value = obj["choices"][idx]["label"] if idx is not None else "Inconsistent (pick one)"
                 changed = obj["id"] in self.pending
                 # Left/right only: A/B buttons never change a multi-choice setting (PixelFreak, 2026-12-01).
                 self.items.append(Item("option", (260, y, 760, height), None, option=obj))
@@ -527,7 +527,7 @@ class Menu:
                     self.busy = None
             self._start("Re-applying settings…", work, note="Please wait. Large bezel sets can take a minute.")
         self.ask("Re-apply all settings?",
-                 "Writes every current setting again (Custom ones are skipped).",
+                 "Writes every current setting again (Inconsistent ones are skipped).",
                  [("Cancel", None), ("Re-apply", go)], focus=0)
 
     def draw_confirm(self):

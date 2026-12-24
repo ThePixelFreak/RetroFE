@@ -513,7 +513,7 @@ def main():
         print(f"[{s['title']}]")
         for o in s["options"]:
             n = eng.current(o)
-            print(f"  {o['label']:<34} {o['choices'][n]['label'] if n is not None else 'Custom (matches no choice)'}")
+            print(f"  {o['label']:<34} {o['choices'][n]['label'] if n is not None else 'Inconsistent (matches no choice)'}")
 
 
 if __name__ == "__main__":
