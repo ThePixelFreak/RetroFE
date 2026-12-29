@@ -29,6 +29,21 @@ KEY_PAGEUP, KEY_PAGEDOWN = 1073741899, 1073741902
 # Logical inputs the menu understands
 UP, DOWN, LEFT, RIGHT, SELECT, BACK, PAGE_UP, PAGE_DOWN, QUIT = (
     "up", "down", "left", "right", "select", "back", "page_up", "page_down", "quit")
+BUTTON_X, BUTTON_Y, START = "button_x", "button_y", "start"   # on-screen keyboard (Wi-Fi password)
+PAD_START = 6
+REDRAW = "redraw"    # not a press: the window was shown or changed size (menu ignores it, just redraws)
+
+# Window events that need a redraw: EXPOSED, RESIZED, PIXEL_SIZE_CHANGED. On a fixed-size screen
+# (Anbernic, Wayland fullscreen) the first frame can be drawn before the final size arrives.
+EV_WINDOW_REDRAW = (0x204, 0x206, 0x207)
+
+# Confirm/back buttons. SDL3 buttons are positional (0 = bottom, 1 = right face button). Xbox-style
+# pads (Steam Deck) confirm with the bottom button; Nintendo-style pads (Anbernic) with the right one.
+# COINOPS_PAD_LAYOUT=nintendo swaps them (PixelFreak, 2026-12-24).
+if os.environ.get("COINOPS_PAD_LAYOUT", "").lower() == "nintendo":
+    PAD_CONFIRM, PAD_CANCEL = PAD_B, PAD_A
+else:
+    PAD_CONFIRM, PAD_CANCEL = PAD_A, PAD_B
 
 
 class Rect(C.Structure):
@@ -144,7 +159,8 @@ class Screen:
             self._hide_cursor()
         self.font_path = font_path
         self.fonts, self.texts, self.images, self.pads = {}, {}, {}, {}
-        self.scale, self.ox, self.oy = 1.0, 0.0, 0.0
+        self.scale, self.scale_y, self.ox, self.oy = 1.0, 1.0, 0.0, 0.0
+        self.handheld = False        # 4:3 screen (Anbernic): stretched rows, bigger text, inner focus frame
         self._held = None            # (input, next repeat time)
         self._stick = {}             # pad -> current stick direction
 
@@ -153,8 +169,16 @@ class Screen:
         w, h = C.c_int(), C.c_int()
         self._out_size(self.renderer, C.byref(w), C.byref(h))
         self.scale = min(w.value / WIDTH, h.value / HEIGHT)
+        self.scale_y = self.scale
         self.ox = (w.value - WIDTH * self.scale) / 2
         self.oy = (h.value - HEIGHT * self.scale) / 2
+        # 4:3 handhelds (Anbernic 640x480): use the full height instead of a 640x360 band, so rows
+        # get more room (PixelFreak 2026-12-27: options were crammed together). Text and images keep
+        # their shape; only positions and box heights stretch. 16:9/16:10 screens are unchanged.
+        if h.value and w.value / h.value < 1.5:
+            self.scale_y = h.value / HEIGHT
+            self.oy = 0.0
+        self.handheld = self.scale_y != self.scale
         self._color(self.renderer, *color, 255)
         self._clear(self.renderer)
 
@@ -167,7 +191,7 @@ class Screen:
         self._present(self.renderer)
 
     def _r(self, x, y, w, h):
-        return Rect(self.ox + x * self.scale, self.oy + y * self.scale, w * self.scale, h * self.scale)
+        return Rect(self.ox + x * self.scale, self.oy + y * self.scale_y, w * self.scale, h * self.scale_y)
 
     # --- whole screen (not just the 1280x720 design area) ---------------------------------
     # The Deck is 1280x800 (16:10); the design area is 16:9 and centred, so backgrounds and dimming
@@ -202,14 +226,18 @@ class Screen:
 
     def frame(self, x, y, w, h, color, width=1):
         self._color(self.renderer, *color, 255)
-        for px in range(max(1, round(width * self.scale))):
-            o = px / self.scale
-            self._outline(self.renderer, C.byref(self._r(x + o, y + o, w - 2 * o, h - 2 * o)))
+        # Whole screen pixels, lines exactly 1 px apart: with a stretched (4:3) layout, design-unit
+        # offsets left a 1 px gap on some rows = "double outline" (PixelFreak 2026-12-27).
+        r = self._r(x, y, w, h)
+        x0, y0 = round(r.x), round(r.y)
+        x1, y1 = round(r.x + r.w), round(r.y + r.h)
+        for o in range(max(1, round(width * self.scale))):
+            self._outline(self.renderer, C.byref(Rect(x0 + o, y0 + o, x1 - x0 - 2 * o, y1 - y0 - 2 * o)))
 
     def line(self, x1, y1, x2, y2, color):
         self._color(self.renderer, *color, 255)
-        self._line(self.renderer, self.ox + x1 * self.scale, self.oy + y1 * self.scale,
-                   self.ox + x2 * self.scale, self.oy + y2 * self.scale)
+        self._line(self.renderer, self.ox + x1 * self.scale, self.oy + y1 * self.scale_y,
+                   self.ox + x2 * self.scale, self.oy + y2 * self.scale_y)
 
     # --- images --------------------------------------------------------------------------
     def image(self, path):
@@ -228,9 +256,12 @@ class Screen:
         if not tex:
             return False
         sw, sh = (src[2], src[3]) if src else (iw, ih)
-        if fit and sw and sh:
-            s = min(w / sw, h / sh)
-            x, y, w, h = x + (w - sw * s) / 2, y + (h - sh * s) / 2, sw * s, sh * s
+        if sw and sh and (fit or self.scale_y != self.scale):
+            # keep the picture's shape on screen (also when the layout is stretched vertically)
+            pw, ph = w * self.scale, h * self.scale_y
+            k = min(pw / sw, ph / sh) if fit else pw / sw
+            nw, nh = sw * k / self.scale, sh * k / self.scale_y
+            x, y, w, h = x + (w - nw) / 2, y + (h - nh) / 2, nw, nh
         self._tex_alpha(tex, alpha)
         srect = Rect(*src) if src else None
         self._tex_draw(self.renderer, tex, C.byref(srect) if srect else None, C.byref(self._r(x, y, w, h)))
@@ -242,6 +273,8 @@ class Screen:
         (PixelFreak, 2026-12-02): sizes under 20 move half way to 20 (14 -> 17, 16 -> 18, 18 -> 19)."""
         if size < 20:
             size += (20 - size) / 2
+        if self.handheld:   # 640x480: a bit bigger for legibility (PixelFreak 2026-12-27)
+            return max(14, round(size * self.scale_y * 1.2))
         return max(12, round(size * self.scale))
 
     def font(self, size):
@@ -257,7 +290,7 @@ class Screen:
     def measure(self, text, size=20):
         w, h = C.c_int(), C.c_int()
         self._str_size(self.font(size), text.encode(), 0, C.byref(w), C.byref(h))
-        return w.value / self.scale, h.value / self.scale
+        return w.value / self.scale, h.value / self.scale_y
 
     def text(self, text, x, y, size=20, color=TEXT):
         if not text:
@@ -279,7 +312,7 @@ class Screen:
             self.texts[key] = (tex, w.value, h.value)
         tex, w, h = self.texts[key]
         # whole-pixel position: text drawn between pixels gets resampled and looks soft/jagged
-        r = Rect(round(self.ox + x * self.scale), round(self.oy + y * self.scale), w, h)
+        r = Rect(round(self.ox + x * self.scale), round(self.oy + y * self.scale_y), w, h)
         self._tex_draw(self.renderer, tex, None, C.byref(r))
 
     def fit(self, text, width, size=20):
@@ -309,7 +342,7 @@ class Screen:
             return
         fill = GOLD if primary and focused else PRIMARY_FILL if primary else FOCUS_FILL if focused else PANEL
         self.rect(x, y, w, h, fill)
-        if focused or selected:
+        if (focused and not self.handheld) or selected:   # handheld: only the outer focus frame
             self.frame(x, y, w, h, GOLD)
         right_room = 0
         if value:
@@ -324,19 +357,26 @@ class Screen:
         tw, th = self.measure(label, label_size)
         sh = self.measure(secondary, secondary_size)[1] if secondary else 0
         block = th + (2 + sh if secondary else 0)
-        tx = x + (w - tw) / 2 if centered else x + 16
+        pad = 20 if self.handheld else 16    # handheld: text further from the focus frame
+        tx = x + (w - tw) / 2 if centered else x + pad
         ty = y + (h - block) / 2
         self.text(label, tx, ty, label_size, (18, 14, 8) if primary and focused else GOLD if primary else TEXT)
         if secondary:
-            self.text(self.fit(secondary, w - 32 - right_room, secondary_size), x + 16, ty + th + 2, secondary_size, secondary_color)
+            self.text(self.fit(secondary, w - 2 * pad - right_room, secondary_size), x + pad, ty + th + 2, secondary_size, secondary_color)
         if focused:
-            self.frame(x - 4, y - 4, w + 8, h + 8, GOLD, 3)
+            if self.handheld:   # 4 px around the row, into the gap: room around the text (PixelFreak 2026-12-27)
+                ox, oy = 4 / self.scale, 4 / self.scale_y
+                self.frame(x - ox, y - oy, w + 2 * ox, h + 2 * oy, GOLD, 3)
+            else:
+                self.frame(x - 4, y - 4, w + 8, h + 8, GOLD, 3)
 
     # --- input ---------------------------------------------------------------------------
     def _from_event(self, ev):
         t = ev.type
         if t == EV_QUIT:
             return QUIT
+        if t in EV_WINDOW_REDRAW:
+            return REDRAW
         if t == EV_PAD_ADDED:
             which = ev.pdevice.which
             if which not in self.pads:
@@ -360,8 +400,9 @@ class Screen:
                 self._held = None
             return None
         if t == EV_PAD_DOWN:
-            return {PAD_UP: UP, PAD_DOWN: DOWN, PAD_LEFT: LEFT, PAD_RIGHT: RIGHT, PAD_A: SELECT,
-                    PAD_B: BACK, PAD_L1: PAGE_UP, PAD_R1: PAGE_DOWN}.get(ev.pbutton.button)
+            return {PAD_UP: UP, PAD_DOWN: DOWN, PAD_LEFT: LEFT, PAD_RIGHT: RIGHT, PAD_CONFIRM: SELECT,
+                    PAD_CANCEL: BACK, PAD_L1: PAGE_UP, PAD_R1: PAGE_DOWN, PAD_X: BUTTON_X,
+                    PAD_Y: BUTTON_Y, PAD_START: START}.get(ev.pbutton.button)
         if t == EV_PAD_UP:
             if self._held and self._held[0] == {PAD_UP: UP, PAD_DOWN: DOWN, PAD_LEFT: LEFT, PAD_RIGHT: RIGHT}.get(ev.pbutton.button):
                 self._held = None

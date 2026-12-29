@@ -22,9 +22,11 @@ sys.path.insert(0, str(HERE))
 import engine as eng                                    # noqa: E402
 import sysinfo                                          # noqa: E402
 import ui                                               # noqa: E402
+import wifi                                             # noqa: E402  (Anbernic only, task 5.12)
 from ui import GOLD, TEXT, MUTED, PANEL, LINE, ERROR    # noqa: E402
 
-RETURN, EXIT = 10, 30
+RETURN, EXIT, REBOOT = 10, 30, 40      # handheld: 30 = power off, 40 = restart (coinops-frontend)
+HANDHELD = wifi.available()
 MENU_VERSION = "SD menu 0.1"
 FOOTER_Y = 646
 
@@ -53,6 +55,7 @@ class Menu:
         self.pending = {}                     # option id -> choice index
         self.current = None                    # option id -> detected index (None = Inconsistent)
         self.engine = None
+        self.loaded = False                    # options load finished (even if it failed)
         self.error = ""
         self.notice = ""
         self.confirm = None                    # dict(title, text, buttons=[(label, fn)], focus)
@@ -60,6 +63,7 @@ class Menu:
         self.busy_note = "Please wait."         # second line of the "Please wait" box
         self._worker = None
         self.items = []
+        self.wifi = None                       # Wi-Fi screen data: on, status, nets, scanning
         self.label = self._release_label()
         threading.Thread(target=self._load, daemon=True).start()
 
@@ -77,6 +81,8 @@ class Menu:
         except Exception as exc:                                  # shown on the Config screen
             self.error = f"Could not read the menu options: {exc}"
             self.current = {}
+        finally:
+            self.loaded = True
 
     def dirty(self):
         return any(self.current.get(k) != v for k, v in self.pending.items()) if self.current is not None else False
@@ -125,6 +131,12 @@ class Menu:
             return
         # No "Exit to Steam?" box (PixelFreak, 2026-12-01): EXIT closes straight away.
         self._stop(result)
+
+    def ask_power(self):
+        """Handheld EXIT: there is no other way to switch off (no EmulationStation), so ask first."""
+        self.ask("Turn off the device?", "Power off, or restart the device.",
+                 [("Cancel", None), ("Restart", lambda: self.finish(REBOOT)),
+                  ("Power off", lambda: self.finish(EXIT))], focus=2)
 
     def _stop(self, result):
         self.result = result
@@ -270,7 +282,7 @@ class Menu:
         # Order and default (PixelFreak, 2026-12-01): CONFIG / RETURN / EXIT, with EXIT highlighted first.
         entries = [("config.png", "CONFIG", lambda: self.go("config", focus=0)),
                    ("return.png", "RETURN", lambda: self.finish(RETURN)),
-                   ("exit.png", "EXIT", lambda: self.finish(EXIT))]
+                   ("exit.png", "EXIT", self.ask_power if HANDHELD else lambda: self.finish(EXIT))]
         if not hasattr(self, "_bounds"):
             try:
                 self._bounds = json.loads((self.assets / "wordmark-bounds.json").read_text())
@@ -307,18 +319,23 @@ class Menu:
     def draw_config(self):
         self.header("Make CoinOPS your own", "Changes stay pending until you choose Apply.")
         s = self.scr
-        if self.engine is None:
-            s.text("Reading your settings…" if not self.error else "", 260, 240, 20, MUTED)
+        if self.engine is None and not self.loaded:
+            s.text("Reading your settings…", 260, 240, 20, MUTED)
             self.footer(apply_buttons=False)
             return
-        top_level = [sec for sec in self.engine.sections if not sec.get("parent")]
+        # No options file (Anbernic demo): still offer Wi-Fi and System info (PixelFreak, 2026-12-27).
+        top_level = [sec for sec in self.engine.sections if not sec.get("parent")] if self.engine else []
         rows = [(sec["title"], sec.get("summary", ""), lambda sec=sec: self.open_section(sec), sec.get("id"))
                 for sec in top_level]
+        if wifi.available():
+            rows.append(("Wi-Fi", "Choose a network and enter its password", self.open_wifi, None))
         rows.append(("System info", "Hardware, storage and video decoding", lambda: self.go("info"), None))
         # Row sizes as in Inigo's menu: 8 sections 44/47, more than 8 compact 38/42 without the
         # second line, otherwise 48/52.
         compact = len(rows) > 8
         height, step = (38, 42) if compact else (44, 46) if len(rows) == 8 else (48, 52)
+        if self.scr.handheld and len(rows) < 7:     # 640x480: more room between rows
+            height, step = 56, 68
         y = first = 214 if len(rows) >= 8 else 218        # Restart must end above the footer line
         for n, (label, summary, action, sid) in enumerate(rows):
             self.items.append(Item("row", (260, y, 760, height), action))
@@ -352,7 +369,7 @@ class Menu:
         # the options, as a plain row that opens the child section.
         rows += [("child", c) for c in self.engine.sections if c.get("parent") == section.get("id")]
         rows += [("action", self.engine.actions[a]) for a in section.get("actions", []) if a in self.engine.actions]
-        top, step, height, visible = 222, 50, 44, 8
+        top, step, height, visible = (222, 68, 56, 6) if self.scr.handheld else (222, 50, 44, 8)
         focus = self.focus.get("section", 0)
         first = self.scroll.get("section", 0)
         if focus < len(rows):
@@ -530,6 +547,279 @@ class Menu:
                  "Writes every current setting again (Inconsistent ones are skipped).",
                  [("Cancel", None), ("Re-apply", go)], focus=0)
 
+    # --- Wi-Fi (Anbernic handhelds, task 5.12: replaces EmulationStation's Wi-Fi screen) --------
+    KB_PAGES = (("1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_.@"),
+                ("!@#$%^&*()", "QWERTYUIOP", "ASDFGHJKL+", "ZXCVBNM=,?"),
+                ("1234567890", "~`|\\{}[]<>", "\"';:/?!+=*", "#$%^&()_,@"))
+    KB_X, KB_W, KB_TOP, KB_STEP, KB_H = 140, 1000, 300, 68, 58
+
+    def open_wifi(self):
+        self.go("wifi", focus=0)
+        self.wifi_refresh(rescan=True)
+
+    def wifi_refresh(self, rescan=False):
+        if getattr(self, "_wifi_thread", None) is not None and self._wifi_thread.is_alive():
+            return
+        old = dict(self.wifi or {})
+        self.wifi = dict(old, scanning=True)
+
+        def work():
+            try:
+                on = wifi.radio_on()
+                status = wifi.status()
+                nets = wifi.scan(rescan) if on else []
+                self.wifi = dict(on=on, status=status, nets=nets, scanning=False)
+            except Exception as exc:
+                traceback.print_exc()
+                self.wifi = dict(old, scanning=False)
+                self.error = f"Wi-Fi: {exc}"
+        self._wifi_thread = threading.Thread(target=work, daemon=True)
+        self._wifi_thread.start()
+
+    def draw_wifi(self):
+        w = self.wifi or {}
+        on = w.get("on", True)
+        state, name, ip = w.get("status") or ("", "", "")
+        if not on:
+            sub = "Wi-Fi is off."
+        elif w.get("status") is None:
+            sub = "Checking…"
+        elif state == "connected":
+            sub = f"Connected to {name}" + (f"  ·  {ip}" if ip else "")
+        else:
+            sub = (state or "not connected").capitalize() + "."
+        self.header("Wi-Fi", sub)
+        s = self.scr
+        rows = [("toggle", None)]
+        if on:
+            rows.append(("scan", None))
+            rows += [("net", n) for n in w.get("nets", [])]
+        top, step, height, visible = (222, 68, 56, 6) if self.scr.handheld else (222, 50, 44, 8)
+        focus = self.focus.get("wifi", 0)
+        first = self.scroll.get("wifi", 0)
+        if focus < len(rows):
+            first = min(max(first, focus - visible + 1), focus)
+        first = max(0, min(first, max(0, len(rows) - visible)))
+        self.scroll["wifi"] = first
+        for n, (kind, net) in enumerate(rows):
+            if not first <= n < first + visible:
+                self.items.append(Item("hidden", None))
+                continue
+            y = top + (n - first) * step
+            rect = (260, y, 760, height)
+            if kind == "toggle":
+                self.items.append(Item("row", rect, self.wifi_toggle))
+                s.row(*rect, "Wi-Fi", focused=self.focused(n), value="On" if on else "Off", label_size=20)
+            elif kind == "scan":
+                self.items.append(Item("row", rect, lambda: self.wifi_refresh(rescan=True)))
+                s.row(*rect, "Searching…" if w.get("scanning") else "Search again", focused=self.focused(n),
+                      centered=True, label_size=18)
+            else:
+                self.items.append(Item("row", rect, lambda net=net: self.wifi_select(net)))
+                note = ("Connected" if net["connected"] else "Saved" if net["saved"] else
+                        "Not supported here" if net["unsupported"] else
+                        "Needs a password" if net["key"] else "Open network")
+                s.row(*rect, net["ssid"], focused=self.focused(n), value=f"{net['signal']}%",
+                      secondary=note, secondary_color=GOLD if net["connected"] else MUTED,
+                      label_size=18, secondary_size=13)
+        if on and not w.get("nets") and not w.get("scanning") and w.get("status") is not None:
+            s.text("No networks found. Choose Search again.", 260, top + 2 * step + 8, 18, MUTED)
+        if len(rows) > visible:
+            s.text(f"{first + 1}-{min(len(rows), first + visible)} of {len(rows)}", 1030, top + 4, 14, MUTED)
+        self.footer(apply_buttons=False)
+
+    def wifi_toggle(self):
+        on = not (self.wifi or {}).get("on", True)
+
+        def work():
+            try:
+                wifi.set_radio(on)
+                if on:
+                    time.sleep(3)                 # give the radio a moment before searching
+                self.notice = "Wi-Fi is on." if on else "Wi-Fi is off."
+                self.error = ""
+                self._after = lambda: self.wifi_refresh(rescan=on)
+            except Exception as exc:
+                traceback.print_exc()
+                self.error = f"Wi-Fi: {exc}"
+            finally:
+                self.busy = None
+        self._start("Switching Wi-Fi on…" if on else "Switching Wi-Fi off…", work, note="Please wait.")
+
+    def wifi_job(self, text, fn):
+        def work():
+            try:
+                self.notice = fn() or ""
+                self.error = ""
+            except Exception as exc:
+                traceback.print_exc()
+                self.error = f"Wi-Fi: {exc}"
+            finally:
+                self._after = lambda: self.wifi_refresh(rescan=False)
+                self.busy = None
+        self._start(text, work, note="Please wait.")
+
+    def wifi_select(self, net):
+        ssid = net["ssid"]
+        if net["unsupported"]:
+            self.error = f"{ssid} uses enterprise or WEP security, which this menu cannot set up."
+            return
+        forget = ("Forget", lambda: self.wifi_job("Forgetting " + ssid + "…",
+                                                  lambda: (wifi.forget(net), f"Forgot {ssid}.")[1]))
+        if net["connected"]:
+            buttons = [("Cancel", None), ("Disconnect", lambda: self.wifi_job(
+                "Disconnecting…", lambda: (wifi.disconnect(), f"Disconnected from {ssid}.")[1]))]
+            if net["saved"]:
+                buttons.insert(1, forget)
+            self.ask(ssid, "You are connected to this network.", buttons, focus=0)
+        elif net["saved"]:
+            self.ask(ssid, "This network is saved.", [("Cancel", None), forget,
+                     ("Connect", lambda: self.wifi_connect(net, None))], focus=2)
+        elif not net["key"]:
+            self.wifi_connect(net, None)
+        else:
+            self.open_keyboard(net)
+
+    def wifi_connect(self, net, password):
+        def work():
+            try:
+                self.notice = wifi.connect(net, password)
+                self.error = ""
+                self._after = self._keyboard_done
+            except Exception as exc:
+                traceback.print_exc()
+                self.notice = ""
+                if password is None and net["key"]:          # saved password no longer works
+                    self._after = lambda: self.open_keyboard(net, f"Could not connect: {exc}")
+                elif password is None:
+                    self.error = f"Could not connect: {exc}"
+                    self._after = lambda: self.wifi_refresh(rescan=False)
+                else:                                         # stay on the keyboard, keep the text
+                    self.error = f"Could not connect: {exc}"
+            finally:
+                self.busy = None
+        self._start(f"Connecting to {net['ssid']}…", work, note="Please wait. This can take up to a minute.")
+
+    def _keyboard_done(self):
+        if self.screen == "keyboard":                 # back to the list, keeping the "Connected" note
+            self.screen, self.state = self.stack.pop() if self.stack else ("wifi", {})
+        self.wifi_refresh(rescan=False)
+
+    def open_keyboard(self, net, error=""):
+        self.go("keyboard", net=net, text="", page=0, show=False, r=1, c=0)
+        self.error = error
+
+    def _kb_special(self):
+        """Bottom row of the keyboard: (label, width, action name) with x positions."""
+        st = self.state
+        keys = [("abc" if st["page"] == 1 else "ABC", 150, "shift"),
+                ("abc" if st["page"] == 2 else "#+=", 150, "sym"),
+                ("Space", 220, "space"), ("Delete", 150, "delete"),
+                ("Hide" if st["show"] else "Show", 130, "show"), ("Connect", 160, "connect")]
+        gap = (self.KB_W - sum(k[1] for k in keys)) / (len(keys) - 1)
+        out, x = [], self.KB_X
+        for label, width, name in keys:
+            out.append((label, x, width, name))
+            x += width + gap
+        return out
+
+    def draw_keyboard(self):
+        st = self.state
+        self.header("Password for " + st["net"]["ssid"], "A: type   B: delete   Y: ABC   X: #+=   Start: connect")
+        s = self.scr
+        page = self.KB_PAGES[st["page"]]
+        # Password field
+        s.rect(self.KB_X, 214, self.KB_W, 60, PANEL)
+        s.frame(self.KB_X, 214, self.KB_W, 60, GOLD, 2)
+        shown = st["text"] if st["show"] else "•" * len(st["text"])
+        while shown and s.measure(shown + "_", 28)[0] > self.KB_W - 80:
+            shown = shown[1:]                          # long password: show its end
+        s.text(shown + "_", self.KB_X + 18, 226, 28, TEXT)
+        s.text_right(f"{len(st['text'])}", self.KB_X + self.KB_W - 14, 234, 16, MUTED)
+        kw = (self.KB_W - 9 * 8) / 10
+        for r, chars in enumerate(page):
+            y = self.KB_TOP + r * self.KB_STEP
+            for c, ch in enumerate(chars):
+                x = self.KB_X + c * (kw + 8)
+                focused = st["r"] == r and st["c"] == c and not self.busy and not self.confirm
+                s.row(x, y, kw, self.KB_H, ch, focused=focused, centered=True, label_size=26)
+        y = self.KB_TOP + len(page) * self.KB_STEP
+        for n, (label, x, width, name) in enumerate(self._kb_special()):
+            focused = st["r"] == len(page) and st["c"] == n and not self.busy and not self.confirm
+            active = (name == "shift" and st["page"] == 1) or (name == "sym" and st["page"] == 2)
+            s.row(x, y, width, self.KB_H, label, focused=focused, centered=True, label_size=20,
+                  primary=name == "connect", selected=active)
+        s.text("D-pad: move   B with an empty password: back", 140, FOOTER_Y + 50, 14, MUTED)
+
+    def kb_key(self, key):
+        st = self.state
+        page = self.KB_PAGES[st["page"]]
+        special = self._kb_special()
+        nrows = len(page) + 1
+        r, c = st["r"], st["c"]
+        kw = (self.KB_W - 9 * 8) / 10
+
+        def centre(row, col):
+            if row == len(page):
+                _, x, width, _ = special[col]
+                return x + width / 2
+            return self.KB_X + col * (kw + 8) + kw / 2
+
+        def nearest(row, cx):
+            if row == len(page):
+                return min(range(len(special)), key=lambda i: abs(special[i][1] + special[i][2] / 2 - cx))
+            return max(0, min(len(page[row]) - 1, int((cx - self.KB_X) // (kw + 8))))
+
+        if key in (ui.UP, ui.DOWN):
+            cx = centre(r, c)
+            r = (r + (-1 if key == ui.UP else 1)) % nrows
+            c = nearest(r, cx)
+        elif key in (ui.LEFT, ui.RIGHT):
+            size = len(special) if r == len(page) else len(page[r])
+            c = (c + (-1 if key == ui.LEFT else 1)) % size
+        elif key == ui.SELECT:
+            if r < len(page):
+                self.kb_type(page[r][c])
+            else:
+                self.kb_action(special[c][3])
+        elif key == ui.BACK:
+            if st["text"]:
+                st["text"] = st["text"][:-1]
+            else:
+                self.back()
+                return
+        elif key == ui.BUTTON_Y:
+            self.kb_action("shift")
+        elif key == ui.BUTTON_X:
+            self.kb_action("sym")
+        elif key == ui.START:
+            self.kb_action("connect")
+        st["r"], st["c"] = r, c
+
+    def kb_type(self, ch):
+        st = self.state
+        if len(st["text"]) < 63:
+            st["text"] += ch
+            self.error = ""
+
+    def kb_action(self, name):
+        st = self.state
+        if name == "shift":
+            st["page"] = 0 if st["page"] == 1 else 1
+        elif name == "sym":
+            st["page"] = 0 if st["page"] == 2 else 2
+        elif name == "space":
+            self.kb_type(" ")
+        elif name == "delete":
+            st["text"] = st["text"][:-1]
+        elif name == "show":
+            st["show"] = not st["show"]
+        elif name == "connect":
+            if len(st["text"]) < 8:
+                self.error = "Wi-Fi passwords have at least 8 characters."
+            else:
+                self.wifi_connect(st["net"], st["text"])
+
     def draw_confirm(self):
         s, c = self.scr, self.confirm
         s.rect_full((0, 0, 0), 120)
@@ -567,6 +857,9 @@ class Menu:
                 self.confirm = None
                 if fn:
                     fn()
+            return
+        if self.screen == "keyboard":
+            self.kb_key(key)
             return
         items = self.items
         if not items:
@@ -606,7 +899,7 @@ class Menu:
     def _signature(self):
         """What background work can change on screen; redraw only when it changes."""
         return (self.busy, self.engine is None, self.error, self.notice,
-                str(getattr(self, "hw_rows", None)), str(getattr(self, "decoding", None)))
+                str(getattr(self, "hw_rows", None)), str(getattr(self, "decoding", None)), str(self.wifi))
 
     def run(self):
         dirty = True
@@ -618,7 +911,8 @@ class Menu:
                 seen = self._signature()
                 dirty = False
                 repaint = max(0, repaint - 1)
-            fast = self.busy or self.engine is None or self.info_loading() or repaint
+            fast = (self.busy or self.engine is None or self.info_loading() or repaint
+                    or (self.wifi or {}).get("scanning"))
             keys = self.scr.wait_inputs(100 if fast else 1000)
             self._check_worker()
             video = getattr(self, "_video", None)
